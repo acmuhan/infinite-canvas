@@ -1,14 +1,4 @@
-const BLOCKED_HOSTS = new Set([
-    "localhost",
-    "localhost.localdomain",
-    "metadata",
-    "metadata.google.internal",
-    "metadata.goog",
-    "instance-data",
-    "kubernetes",
-    "kubernetes.default",
-    "kubernetes.default.svc",
-]);
+const BLOCKED_HOSTS = new Set(["localhost", "localhost.localdomain", "metadata", "metadata.google.internal", "metadata.goog", "instance-data", "kubernetes", "kubernetes.default", "kubernetes.default.svc"]);
 
 const BLOCKED_SUFFIXES = [".localhost", ".local", ".internal", ".lan", ".home", ".corp", ".localdomain"];
 
@@ -81,24 +71,34 @@ function ipv4Blocked(octets) {
     return false;
 }
 
-function ipv6Blocked(groups) {
-    if (groups.every((part, index) => part === 0 || (index === 7 && part === 1))) return true;
-    if (groups.every((part) => part === 0)) return true;
-    const first = groups[0];
-    if ((first & 0xfe00) === 0xfc00) return true;
-    if ((first & 0xffc0) === 0xfe80) return true;
-    if ((first & 0xff00) === 0xff00) return true;
+function mappedIPv4(groups) {
     if (groups.slice(0, 5).every((part) => part === 0) && groups[5] === 0xffff) {
-        return ipv4Blocked([(groups[6] >> 8) & 255, groups[6] & 255, (groups[7] >> 8) & 255, groups[7] & 255]);
+        return [(groups[6] >> 8) & 255, groups[6] & 255, (groups[7] >> 8) & 255, groups[7] & 255];
     }
-    if (groups.slice(0, 6).every((part) => part === 0)) {
-        return ipv4Blocked([(groups[6] >> 8) & 255, groups[6] & 255, (groups[7] >> 8) & 255, groups[7] & 255]);
+    if (groups.slice(0, 6).every((part) => part === 0) && !(groups[6] === 0 && (groups[7] === 0 || groups[7] === 1))) {
+        return [(groups[6] >> 8) & 255, groups[6] & 255, (groups[7] >> 8) & 255, groups[7] & 255];
     }
+    return null;
+}
+
+function ipv6Blocked(groups) {
+    const mapped = mappedIPv4(groups);
+    if (mapped) return ipv4Blocked(mapped);
+    // Only global unicast 2000::/3 is allowed; this rejects loopback, ULA, link-local,
+    // site-local fec0::/10, NAT64 64:ff9b::/96, multicast, and other non-GUA space.
+    if ((groups[0] & 0xe000) !== 0x2000) return true;
+    if (groups[0] === 0x2002) return true; // 6to4 2002::/16
+    if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true; // documentation 2001:db8::/32
+    if (groups[0] === 0x2001 && groups[1] === 0) return true; // TEREDO 2001::/32
     return false;
 }
 
 export function ipBlocked(value) {
-    const host = stripBrackets(String(value || "").trim().toLowerCase());
+    const host = stripBrackets(
+        String(value || "")
+            .trim()
+            .toLowerCase(),
+    );
     const v4 = parseIPv4(host);
     if (v4) return ipv4Blocked(v4);
     const v6 = parseIPv6(host);
@@ -107,7 +107,11 @@ export function ipBlocked(value) {
 }
 
 export function hostnameBlocked(hostname, selfHost) {
-    const host = stripBrackets(String(hostname || "").trim().toLowerCase()).replace(/\.$/, "");
+    const host = stripBrackets(
+        String(hostname || "")
+            .trim()
+            .toLowerCase(),
+    ).replace(/\.$/, "");
     if (!host) return true;
     if (selfHost && host === stripBrackets(selfHost.toLowerCase()).replace(/\.$/, "")) return true;
     if (BLOCKED_HOSTS.has(host) || BLOCKED_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;
@@ -122,9 +126,20 @@ export function parseAllowedHosts(value) {
         .filter(Boolean);
 }
 
+export function parseAllowedOrigins(value) {
+    return String(value || "")
+        .split(",")
+        .map((item) => item.trim().replace(/\/+$/, ""))
+        .filter(Boolean);
+}
+
 export function hostAllowed(hostname, allowed) {
     if (!allowed.length) return true;
-    const host = stripBrackets(String(hostname || "").trim().toLowerCase()).replace(/\.$/, "");
+    const host = stripBrackets(
+        String(hostname || "")
+            .trim()
+            .toLowerCase(),
+    ).replace(/\.$/, "");
     return allowed.some((entry) => {
         if (entry.startsWith("*.")) {
             const suffix = entry.slice(1);
@@ -132,6 +147,12 @@ export function hostAllowed(hostname, allowed) {
         }
         return host === entry;
     });
+}
+
+export function originAllowed(origin, allowed) {
+    if (!allowed.length) return true;
+    if (!origin) return false;
+    return allowed.includes(origin.replace(/\/+$/, ""));
 }
 
 export function assertPublicHttpUrl(target, selfHost, allowedHosts) {
@@ -159,7 +180,8 @@ export async function resolvePublicAddresses(hostname, fetchImpl) {
         const data = await response.json();
         return Array.isArray(data?.Answer) ? data.Answer.filter((item) => item.type === (type === "A" ? 1 : 28)).map((item) => item.data) : [];
     };
-    const addresses = [...(await lookup("A")), ...(await lookup("AAAA"))];
+    const [a, aaaa] = await Promise.all([lookup("A"), lookup("AAAA")]);
+    const addresses = [...a, ...aaaa];
     if (!addresses.length) throw new Error("dns lookup failed");
     if (addresses.some((address) => ipBlocked(address))) return [];
     return addresses;

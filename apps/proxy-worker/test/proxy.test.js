@@ -4,6 +4,11 @@ import { describe, it } from "node:test";
 import { handleProxy } from "../src/index.js";
 import { hostnameBlocked, ipBlocked } from "../src/ssrf.js";
 
+function assertAuthSafe(response) {
+    assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(response.headers.get("cache-control"), "no-store");
+}
+
 const TOKEN = "test-proxy-token-value";
 const ENV = { PROXY_TOKEN: TOKEN, ALLOWED_HOSTS: "" };
 const WORKER = "https://infinite-canvas-proxy.example.workers.dev";
@@ -88,10 +93,12 @@ describe("auth", () => {
     it("rejects missing and wrong tokens", async () => {
         const missing = await handleProxy(request("/https://api.example.com/v1/models"), ENV, { fetch: mockFetch(() => new Response("ok")) });
         assert.equal(missing.status, 401);
+        assertAuthSafe(missing);
         const wrong = await handleProxy(request("/wrong-token/https://api.example.com/v1/models"), ENV, { fetch: mockFetch(() => new Response("ok")) });
         assert.equal(wrong.status, 401);
         const unconfigured = await handleProxy(request(`/${TOKEN}/`), { PROXY_TOKEN: "" }, { fetch: mockFetch(() => new Response("ok")) });
         assert.equal(unconfigured.status, 503);
+        assertAuthSafe(unconfigured);
     });
 
     it("accepts the token header on the original proxy paths", async () => {
@@ -111,12 +118,41 @@ describe("CORS preflight", () => {
                 headers: { origin: "https://canvas.openrealm.dev", "access-control-request-method": "POST" },
             }),
             ENV,
-            { fetch: mockFetch(() => { forwarded = true; return new Response("nope"); }) },
+            {
+                fetch: mockFetch(() => {
+                    forwarded = true;
+                    return new Response("nope");
+                }),
+            },
         );
         assert.equal(forwarded, false);
         assert.equal(response.status, 204);
         assert.equal(response.headers.get("access-control-allow-origin"), "*");
         assert.equal(response.headers.get("access-control-allow-methods"), "*");
+    });
+
+    it("answers header-token preflight without requiring the token", async () => {
+        let forwarded = false;
+        const response = await handleProxy(
+            request("/https://api.example.com/v1/models", {
+                method: "OPTIONS",
+                headers: {
+                    origin: "https://canvas.openrealm.dev",
+                    "access-control-request-method": "POST",
+                    "access-control-request-headers": "authorization,x-canvas-proxy-token",
+                },
+            }),
+            ENV,
+            {
+                fetch: mockFetch(() => {
+                    forwarded = true;
+                    return new Response("nope");
+                }),
+            },
+        );
+        assert.equal(forwarded, false);
+        assert.equal(response.status, 204);
+        assert.equal(response.headers.get("access-control-allow-origin"), "*");
     });
 
     it("answers sync preflight locally and forwards other sync OPTIONS", async () => {
@@ -128,7 +164,12 @@ describe("CORS preflight", () => {
                 headers: { "access-control-request-method": "PROPFIND", "access-control-request-headers": "authorization,depth" },
             }),
             ENV,
-            { fetch: mockFetch(() => { forwarded += 1; return new Response("nope"); }) },
+            {
+                fetch: mockFetch(() => {
+                    forwarded += 1;
+                    return new Response("nope");
+                }),
+            },
         );
         assert.equal(preflight.status, 204);
         assert.equal(preflight.headers.get("access-control-allow-headers"), "authorization,depth");
@@ -222,6 +263,10 @@ describe("SSRF blocking", () => {
         }
         assert.equal(ipBlocked("127.0.0.1"), true);
         assert.equal(hostnameBlocked("localhost", "example.workers.dev"), true);
+        assert.equal(ipBlocked("fec0::1"), true);
+        assert.equal(ipBlocked("64:ff9b::808:808"), true);
+        assert.equal(ipBlocked("2002:c000:0201::1"), true);
+        assert.equal(ipBlocked("2001:4860:4860::8888"), false);
     });
 
     it("blocks DNS answers that resolve to private addresses", async () => {
@@ -242,5 +287,108 @@ describe("SSRF blocking", () => {
         assert.equal(response.status, 200);
         const data = await response.json();
         assert.equal(data.app, "infinite-canvas");
+    });
+});
+
+describe("redirect safety", () => {
+    it("strips credentials on cross-origin redirects", async () => {
+        const hops = [];
+        const response = await handleProxy(
+            request(`/${TOKEN}/https://api.example.com/v1/models`, {
+                headers: { authorization: "Bearer secret", cookie: "sid=1", "x-api-key": "k", "x-goog-api-key": "g" },
+            }),
+            ENV,
+            {
+                fetch: mockFetch((url, init) => {
+                    hops.push({
+                        url,
+                        authorization: init.headers.get("authorization"),
+                        cookie: init.headers.get("cookie"),
+                        apiKey: init.headers.get("x-api-key"),
+                        goog: init.headers.get("x-goog-api-key"),
+                    });
+                    if (url === "https://api.example.com/v1/models") return new Response(null, { status: 302, headers: { location: "https://other.example.com/next" } });
+                    return new Response("ok");
+                }),
+            },
+        );
+        assert.equal(response.status, 200);
+        assert.equal(hops[0].authorization, "Bearer secret");
+        assert.equal(hops[1].url, "https://other.example.com/next");
+        assert.equal(hops[1].authorization, null);
+        assert.equal(hops[1].cookie, null);
+        assert.equal(hops[1].apiKey, null);
+        assert.equal(hops[1].goog, null);
+    });
+
+    it("refuses HTTPS to HTTP redirect downgrade", async () => {
+        const response = await handleProxy(request(`/${TOKEN}/https://api.example.com/v1/models`), ENV, {
+            fetch: mockFetch(() => new Response(null, { status: 302, headers: { location: "http://api.example.com/next" } })),
+        });
+        assert.equal(response.status, 403);
+        assertAuthSafe(response);
+    });
+
+    it("rewrites only POST to GET on 301/302 and keeps PUT", async () => {
+        const methods = [];
+        await handleProxy(request(`/${TOKEN}/https://api.example.com/v1/models`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), ENV, {
+            fetch: mockFetch((url, init) => {
+                methods.push({ url, method: init.method, type: init.headers.get("content-type") });
+                if (url.endsWith("/v1/models")) return new Response(null, { status: 302, headers: { location: "https://api.example.com/v1/next" } });
+                return new Response("ok");
+            }),
+        });
+        assert.equal(methods[1].method, "GET");
+        assert.equal(methods[1].type, null);
+
+        const putMethods = [];
+        await handleProxy(request(`/${TOKEN}/https://api.example.com/v1/models`, { method: "PUT", body: "payload" }), ENV, {
+            fetch: mockFetch((url, init) => {
+                putMethods.push(init.method);
+                if (url.endsWith("/v1/models")) return new Response(null, { status: 301, headers: { location: "https://api.example.com/v1/next" } });
+                return new Response("ok");
+            }),
+        });
+        assert.deepEqual(putMethods, ["PUT", "PUT"]);
+    });
+
+    it("keeps HEAD on 303 and replays a buffered body on 307", async () => {
+        const headMethods = [];
+        await handleProxy(request(`/${TOKEN}/https://api.example.com/v1/models`, { method: "HEAD" }), ENV, {
+            fetch: mockFetch((url, init) => {
+                headMethods.push(init.method);
+                if (url.endsWith("/v1/models")) return new Response(null, { status: 303, headers: { location: "https://api.example.com/v1/next" } });
+                return new Response(null, { status: 200 });
+            }),
+        });
+        assert.deepEqual(headMethods, ["HEAD", "HEAD"]);
+
+        const bodies = [];
+        await handleProxy(request(`/${TOKEN}/https://api.example.com/v1/models`, { method: "POST", body: "replay-me" }), ENV, {
+            fetch: mockFetch(async (url, init) => {
+                bodies.push(init.body ? await new Response(init.body).text() : "");
+                if (url.endsWith("/v1/models")) return new Response(null, { status: 307, headers: { location: "https://api.example.com/v1/next" } });
+                return new Response("ok");
+            }),
+        });
+        assert.deepEqual(bodies, ["replay-me", "replay-me"]);
+    });
+});
+
+describe("origin allowlist and HTML sandbox", () => {
+    it("rejects disallowed origins when ALLOWED_ORIGINS is set", async () => {
+        const env = { ...ENV, ALLOWED_ORIGINS: "https://canvas.openrealm.dev,https://canvas.nachoneko.chat" };
+        const denied = await handleProxy(request(`/${TOKEN}/`, { headers: { origin: "https://evil.example" } }), env, { fetch: mockFetch(() => new Response("nope")) });
+        assert.equal(denied.status, 403);
+        const allowed = await handleProxy(request(`/${TOKEN}/`, { headers: { origin: "https://canvas.openrealm.dev" } }), env, { fetch: mockFetch(() => new Response("nope")) });
+        assert.equal(allowed.status, 200);
+        assert.equal(allowed.headers.get("access-control-allow-origin"), "https://canvas.openrealm.dev");
+    });
+
+    it("adds a sandbox CSP to passthrough HTML", async () => {
+        const response = await handleProxy(request(`/${TOKEN}/https://api.example.com/page`), ENV, {
+            fetch: mockFetch(() => new Response("<html></html>", { headers: { "content-type": "text/html; charset=utf-8" } })),
+        });
+        assert.equal(response.headers.get("content-security-policy"), "sandbox; default-src 'none'");
     });
 });

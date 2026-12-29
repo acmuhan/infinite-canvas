@@ -8,17 +8,30 @@ Cloudflare Workers port of the local CORS forwarder. Use it from the hosted web 
 
 ## 部署 / Deploy
 
-需要 Node.js 18+ 和已登录的 Wrangler。免费套餐即可：无 KV / D1 等绑定，请求体和 SSE 响应按流透传。
+需要 Node.js **>= 22.19**（当前 Wrangler 的 engines 要求）和已登录的 Wrangler。免费套餐即可：无 KV / D1 等绑定，请求体和 SSE 响应按流透传。
 
 ```bash
 cd apps/proxy-worker
 pnpm install
-# 生成足够长的随机令牌，不要写进仓库
+# 生成足够长的随机令牌，不要写进仓库。
+# 若账号里还没有名为 infinite-canvas-proxy 的 Worker，第一次 secret put 会创建它。
 pnpm exec wrangler secret put PROXY_TOKEN
 pnpm exec wrangler deploy
 ```
 
-可选：在 `wrangler.jsonc` 的 `vars.ALLOWED_HOSTS` 填逗号分隔主机名（支持 `*.example.com`）。留空则允许任意公网 http/https 主机。
+建议同时限制来源和目标主机，写进 `wrangler.jsonc` 的 `vars` 后重新 deploy：
+
+```jsonc
+"vars": {
+  "ALLOWED_HOSTS": "api.openai.com,*.openai.com",
+  "ALLOWED_ORIGINS": "https://canvas.openrealm.dev,https://canvas.nachoneko.chat"
+}
+```
+
+- `ALLOWED_HOSTS`：逗号分隔主机名，支持 `*.example.com`。留空则允许任意公网 http/https 主机。
+- `ALLOWED_ORIGINS`：逗号分隔浏览器 Origin。设置后，缺少或不在列表中的 `Origin` 会被拒绝。网页跨域请求会带 Origin；`curl` 默认不带。
+
+Rate Limiting binding 未接入：官方文档未确认 Workers Free 可用，且本 Worker 按无绑定部署。
 
 本地调试：
 
@@ -43,7 +56,7 @@ https://infinite-canvas-proxy.<account>.workers.dev/<PROXY_TOKEN>
 
 因此实际 URL 形如 `https://…workers.dev/<PROXY_TOKEN>/https://api.example.com/v1/models`。令牌请使用 URL 安全字符（字母、数字、`-`、`_`）。不要把该地址发给他人。
 
-无法改路径时，也可以对 Worker 根地址发请求，并带上请求头 `X-Canvas-Proxy-Token: <PROXY_TOKEN>`。当前网页不会发送该头，所以默认请用路径令牌。
+无法改路径时，也可以对 Worker 根地址发请求，并带上请求头 `X-Canvas-Proxy-Token: <PROXY_TOKEN>`。浏览器预检不会带上该自定义头，Worker 对带 `Access-Control-Request-Method` 的 OPTIONS 直接应答。当前网页不会发送该头，所以默认请用路径令牌。
 
 Paste `https://<worker-host>/<PROXY_TOKEN>` into **配置 → 本地代理**. The existing client already prefixes that base URL, so no web-app change is required.
 
@@ -58,8 +71,9 @@ Paste `https://<worker-host>/<PROXY_TOKEN>` into **配置 → 本地代理**. Th
 额外限制：
 
 - 必须提供 `PROXY_TOKEN`（路径第一段或 `X-Canvas-Proxy-Token`）。
-- 只允许 `http`/`https`；阻止私网、回环、链路本地、metadata、以及 Worker 自身主机。
-- 不记录请求体或密钥。访问日志里可能出现带令牌的 URL，请当作密钥保管。
+- 只允许 `http`/`https`；阻止私网、回环、链路本地、非全球单播 IPv6、metadata、以及 Worker 自身主机。
+- 跨域跳转会去掉 Authorization、Cookie 和 API key 类请求头；拒绝 HTTPS→HTTP 降级。
+- 不记录请求体或密钥。Traces 已关闭，invocation logs 已关闭，避免路径令牌进入追踪。请仍把带令牌的 URL 当作密钥保管。
 
 ## 测试 / Tests
 
