@@ -1,0 +1,19 @@
+{
+    "name": "@infinite-canvas/proxy-worker",
+    "version": "0.1.0",
+    "private": true,
+    "description": "Cloudflare Workers port of the Infinite Canvas CORS forwarding proxy.",
+    "license": "MIT",
+    "type": "module",
+    "scripts": {
+        "dev": "wrangler dev",
+        "deploy": "wrangler deploy",
+        "test": "node --test test/*.test.js"
+    },
+    "engines": {
+        "node": ">=22.19.0"
+    },
+    "devDependencies": {
+        "wrangler": "^4.54.0"
+    }
+}

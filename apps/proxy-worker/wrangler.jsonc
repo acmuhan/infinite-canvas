@@ -1,0 +1,24 @@
+{
+    "$schema": "./node_modules/wrangler/config-schema.json",
+    "name": "infinite-canvas-proxy",
+    "main": "src/index.js",
+    "compatibility_date": "2026-12-29",
+    "workers_dev": true,
+    "observability": {
+        "enabled": true,
+        "logs": {
+            "enabled": true,
+            "invocation_logs": false,
+        },
+        "traces": {
+            "enabled": false,
+        },
+    },
+    "vars": {
+        "ALLOWED_HOSTS": "",
+        "ALLOWED_ORIGINS": "",
+    },
+    "secrets": {
+        "required": ["PROXY_TOKEN"],
+    },
+}
