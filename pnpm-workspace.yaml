@@ -9,6 +9,7 @@ allowBuilds:
   pnpm: false
   esbuild: true
   sharp: true
+  workerd: true
 minimumReleaseAgeExclude:
   - '@ai-sdk/anthropic@4.0.90'
   - '@ai-sdk/gateway@4.0.128'
